@@ -67,25 +67,36 @@ sudo SideJITServer --pair
 sudo SideJITServer
 ```
 
-You should see an output similar to this.
+You should see output similar to this:
 
 <img width="602" alt="image" src="https://github.com/user-attachments/assets/fef15573-5a51-4a20-ada3-074f1c7f9765">
 
+If you get an error like `OSError: [Errno 48] Address already in use` there probably already is a server running on the default port (8080). In my case it was Syncthing. You can use a custom port like 8888:
+
+```sh
+# First run
+sudo SideJITServer --port 8888 --pair
+# Consecutive runs once paired
+sudo SideJITServer --port 8888
+```
+
 ##### 2. Install / Run the shortcut
+
+Connect from your iPhone or iPad to your SideJITServer via a web browser (probably Safari) via the local server address to get your UDID. In the example the address is `http://192.168.0.6:8080`. <b>(You must include the http and not include / at the end!)</b>
+
+Copy the UDID beside `usbmux` (example: `0123456789abcdef0123456789abcdef01234567`).
 
 <b><p align="center">Install [this](https://www.icloud.com/shortcuts/b0ffc9c3f0e74e7a8f8052c89fa322cf) shortcut❗</p></b>
 
-After that it's going ask you to put on your device's UDID, Go to your PC and see your local ipaddress mine is `192.168.0.6:8080` and on your phone go to that (your local address) and copy the one beside `usbmux` (example : `00001111-000A1100A11101A`)
+After installing it's going ask you to set the device's UDID you obtained above. 
 
-Now it's gonna ask you for `SideJIT` Server address! Just type in the address you used earlier to access the device's UDID
-
-for example : `http://192.168.0.6:8080` <b>(You must include the http and not include / at the end!)</b>
+Next it's gonna ask you for the `SideJIT` server address. Use the address you connected to earlier using your browser (where you got the device's UDID). 
 
 Now run the shortcut!
 
-It going to ask you to allow to access your local ip address just click allow!
+It's going to ask you to allow access to your local IP address. Just click allow!
 
-Now select the application that you want to give JIT access to and you're done! (it might ask for notification permissions). 
-It is recommended that you allow so you see if the JIT fail or succeed.
+Now select the application that you want to give JIT access to and you're done! (It might ask for notification permissions). It's recommended that you tap allow so you see if the JIT fails or succeeds. The app may need to be running for this to work.
+
 
 Happy JITing! :3
