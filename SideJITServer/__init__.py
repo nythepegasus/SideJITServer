@@ -8,6 +8,7 @@ import os
 import plistlib
 import signal
 import socket
+import subprocess
 import sys
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -16,20 +17,20 @@ from time import sleep
 from urllib.parse import urlparse, parse_qs
 
 import click
-from zeroconf import ServiceInfo, Zeroconf
+from zeroconf import IPVersion, InterfaceChoice, ServiceInfo, Zeroconf
 
-from pymobiledevice3.cli.cli_common import inquirer3
 from pymobiledevice3.common import get_home_folder
 from pymobiledevice3.remote.common import TunnelProtocol
 from pymobiledevice3.exceptions import AlreadyMountedError
-from pymobiledevice3.usbmux import MuxDevice, select_devices_by_connection_type
-from pymobiledevice3.lockdown import UsbmuxLockdownClient, create_using_usbmux
+from pymobiledevice3.usbmux import list_devices, select_devices_by_connection_type
+from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.services.installation_proxy import InstallationProxyService
-from pymobiledevice3.services.mobile_image_mounter import auto_mount_personalized
+from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
-from pymobiledevice3.services.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
+
 from pymobiledevice3.tunneld.api import get_tunneld_devices, TUNNELD_DEFAULT_ADDRESS
 from pymobiledevice3.tunneld.server import TunneldRunner
+from pymobiledevice3.services.mobile_image_mounter import auto_mount_personalized
 
 from pymobiledevice3._version import __version__ as pymd_ver
 from SideJITServer._version import __version__
@@ -56,7 +57,6 @@ class SideStoreLogFormatter(logging.Formatter):
 BONJOUR_SERVICE_NAME = "SideJITServer"
 BONJOUR_SERVICE_TYPES = [
     "_http._tcp.local.",
-    "_sidejitserver._tcp.local.",
 ]
 BONJOUR_PROPERTIES = {'path': '/SideJITServer/'}
 
@@ -67,6 +67,7 @@ log_handler.setFormatter(SideStoreLogFormatter())
 root_logger = logging.getLogger()
 root_logger.handlers = [log_handler]
 root_logger.setLevel(logging.WARNING)
+logging.getLogger("zeroconf").setLevel(logging.ERROR)
 
 
 class App:
@@ -96,25 +97,43 @@ class Device:
     def __repr__(self):
         return f"Device<'{self.udid}', {self.apps}>"
 
-    def refresh_apps(self) -> "Device":
+    async def async_refresh_apps(self) -> "Device":
         try:
-            apps = InstallationProxyService(lockdown=self.handle).get_apps()
+            async with InstallationProxyService(self.handle) as installation_proxy:
+                apps = await installation_proxy.get_apps()
             if isinstance(self.all_apps, list):
-                all_apps = {apps[app].get('CFBundleDisplayName') or apps[app].get('CFBundleName') or app: app for app in apps}
+                all_apps = {
+                    apps[app].get('CFBundleDisplayName') or apps[app].get('CFBundleName') or app: app
+                    for app in apps
+                }
                 self.all_apps = [App(name, bundle) for name, bundle in all_apps.items()]
-            apps = {apps[app].get('CFBundleDisplayName') or apps[app].get('CFBundleName') or app: app for app in apps if 'Entitlements' in apps[app]
-                    and 'get-task-allow' in apps[app]['Entitlements'] and apps[app]['Entitlements']['get-task-allow']}
-            self.apps = [App(name, bundle) for name, bundle in apps.items()]
+            filtered_apps = {
+                apps[app].get('CFBundleDisplayName') or apps[app].get('CFBundleName') or app: app
+                for app in apps
+                if 'Entitlements' in apps[app]
+                and 'get-task-allow' in apps[app]['Entitlements']
+                and apps[app]['Entitlements']['get-task-allow']
+            }
+            self.apps = [App(name, bundle) for name, bundle in filtered_apps.items()]
         except Exception as e:
             logging.error(f"Failed to refresh apps for {self.udid}: {e}")
         return self
 
+    def refresh_apps(self) -> "Device":
+        return asyncio.run(self.async_refresh_apps())
+
+    async def async_launch_app(self, bundle_id: str, sus: bool = False) -> int:
+        async with DvtProvider(self.handle) as dvt, ProcessControl(dvt) as process_control:
+            return await process_control.launch(
+                bundle_id=bundle_id,
+                arguments=[],
+                kill_existing=False,
+                start_suspended=sus,
+                environment={}
+            )
+
     def launch_app(self, bundle_id: str, sus: bool = False) -> int:
-        with DvtSecureSocketProxyService(lockdown=self.handle) as dvt:
-            process_control = ProcessControl(dvt)
-            return process_control.launch(bundle_id=bundle_id, arguments={},
-                                          kill_existing=False, start_suspended=sus,
-                                          environment={})
+        return asyncio.run(self.async_launch_app(bundle_id, sus))
 
     def enable_jit(self, name: str):
         apps = [a for a in self.apps if a.name == name or a.bundle == name or a.bundle.startswith(name) or name.startswith(a.bundle)]
@@ -122,17 +141,26 @@ class Device:
             return f"Could not find {name!r}!"
         app = apps[0]
 
-        if app.pid > 0 and app.pid == self.launch_app(app.bundle):
-            return f"JIT already enabled for {name!r}!"
+        try:
+            current_pid = self.launch_app(app.bundle)
+            if app.pid > 0 and app.pid == current_pid:
+                return f"JIT already enabled for {name!r}!"
+        except Exception as e:
+            logging.debug(f"Launch check note: {e}")
 
         try:
-            debugserver = \
-            (host, port) = \
-            self.handle.service.address[0], self.handle.get_service_port('com.apple.internal.dt.remote.debugproxy')
+            service_name = "com.apple.internal.dt.remote.debugproxy"
+            if hasattr(self.handle, 'get_service_port'):
+                port = self.handle.get_service_port(service_name)
+                host = getattr(self.handle, 'service', None) and self.handle.service.address[0] or "127.0.0.1"
+            else:
+                port = self.handle.get_service_port(service_name)
+                host = getattr(self.handle, 'service', None) and self.handle.service.address[0] or "127.0.0.1"
 
-            app.pid = self.launch_app(app.bundle, True)
+            app.pid = self.launch_app(app.bundle, sus=True)
 
-            s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            debugserver = (host, port)
+            s = socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(10.0)
             logging.info(f"Connecting to [{host}]:{port}")
             s.connect(debugserver)
@@ -168,47 +196,54 @@ class Device:
     def asdict(self):
         return {self.name: [a.asdict() for a in self.apps]}
 
-def refresh_devs(enable_all_apps: bool = False):
+async def async_refresh_devs(enable_all_apps: bool = False):
     global devs
     new_devs = []
     seen_udids = set()
 
-    # 1. Check tunneld devices (if tunneld is active or non-macOS)
-    try:
-        for dev in get_tunneld_devices():
-            udid = getattr(dev, 'udid', None) or getattr(dev, 'serial', None) or "???"
-            if udid in seen_udids:
-                continue
-            seen_udids.add(udid)
-            try:
-                asyncio.run(auto_mount_personalized(dev))
-            except Exception:
-                pass
-            try:
-                name = getattr(dev, 'name', None) or "iPhone"
-                d = Device(dev, name, udid, [], [] if enable_all_apps else None)
-                new_devs.append(d.refresh_apps())
-                logging.info(f"Discovered device {d.udid} via tunneld ({len(d.apps)} JIT apps)")
-            except Exception as e:
-                logging.error(f"Failed to load tunneld device: {e}")
-    except Exception as e:
-        logging.debug(f"tunneld query note: {e}")
+    is_macos = sys.platform == 'darwin'
+
+    # 1. Check tunneld devices (if non-macOS)
+    if not is_macos:
+        try:
+            tunneld_devs = await get_tunneld_devices()
+            for dev in tunneld_devs:
+                udid = getattr(dev, 'udid', None) or getattr(dev, 'serial', None) or "???"
+                if udid in seen_udids:
+                    continue
+                seen_udids.add(udid)
+                try:
+                    await auto_mount_personalized(dev)
+                except Exception:
+                    pass
+                try:
+                    name = getattr(dev, 'name', None) or "iPhone"
+                    d = Device(dev, name, udid, [], [] if enable_all_apps else None)
+                    await d.async_refresh_apps()
+                    new_devs.append(d)
+                    logging.info(f"Discovered device {d.udid} via tunneld ({len(d.apps)} JIT apps)")
+                except Exception as e:
+                    logging.error(f"Failed to load tunneld device: {e}")
+        except Exception as e:
+            logging.debug(f"tunneld query note: {e}")
 
     # 2. Check direct usbmuxd devices (macOS native or USB connected)
     try:
-        for dev_entry in select_devices_by_connection_type():
+        mux_devs = await list_devices()
+        for dev_entry in mux_devs:
             serial = getattr(dev_entry, 'serial', None)
             if serial and serial not in seen_udids:
                 seen_udids.add(serial)
                 try:
-                    lockdown = create_using_usbmux(serial=serial, autopair=True)
+                    lockdown = await create_using_usbmux(serial=serial, autopair=True)
                     try:
-                        asyncio.run(auto_mount_personalized(lockdown))
+                        await auto_mount_personalized(lockdown)
                     except Exception:
                         pass
                     name = getattr(lockdown, 'name', None) or "iPhone"
                     d = Device(lockdown, name, serial, [], [] if enable_all_apps else None)
-                    new_devs.append(d.refresh_apps())
+                    await d.async_refresh_apps()
+                    new_devs.append(d)
                     logging.info(f"Discovered device {d.udid} via usbmuxd ({len(d.apps)} JIT apps)")
                 except Exception as e:
                     logging.debug(f"Direct usbmuxd attach note for {serial}: {e}")
@@ -217,6 +252,9 @@ def refresh_devs(enable_all_apps: bool = False):
     
     with devs_lock:
         devs = new_devs
+
+def refresh_devs(enable_all_apps: bool = False):
+    asyncio.run(async_refresh_devs(enable_all_apps))
 
 def get_device(udid: str):
     with devs_lock:
@@ -242,6 +280,8 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed_path = urlparse(self.path)
         path_parts = parsed_path.path.strip('/').split('/')
+        if path_parts and path_parts[0] == 'SideJITServer':
+            path_parts = path_parts[1:] if len(path_parts) > 1 else ['']
 
         status_code = 200
         response = {}
@@ -281,27 +321,39 @@ def start_tunneld_proc():
                          protocol=TunnelProtocol('tcp'), mobdev2_monitor=True, usb_monitor=True, wifi_monitor=True, usbmux_monitor=True)
 
 def prompt_device_list(device_list):
-    device_question = [inquirer3.List('device', message='choose device', choices=device_list, carousel=True)]
     try:
-        result = inquirer3.prompt(device_question, raise_keyboard_interrupt=True)
-        return result['device']
-    except KeyboardInterrupt:
-        raise Exception()
+        import questionary
+        answer = questionary.select("Choose device:", choices=[str(d) for d in device_list]).ask()
+        if answer is None:
+            raise KeyboardInterrupt()
+        for d in device_list:
+            if str(d) == answer:
+                return d
+        return device_list[0]
+    except ImportError:
+        return device_list[0]
 
 zeroconf_instance = None
 active_service_infos = []
 tunneld_process = None
 
+dnssd_processes = []
+
 def cleanup():
-    global zeroconf_instance, active_service_infos, tunneld_process
+    global tunneld_process, zeroconf_instance, active_service_infos, dnssd_processes
+    for proc in dnssd_processes:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    dnssd_processes.clear()
+
     if zeroconf_instance is not None:
         zc = zeroconf_instance
-        infos = list(active_service_infos)
         zeroconf_instance = None
-        active_service_infos = []
-        for si in infos:
+        for svc in active_service_infos:
             try:
-                zc.unregister_service(si)
+                zc.unregister_service(svc)
             except Exception:
                 pass
         try:
@@ -318,24 +370,24 @@ def cleanup():
 
 atexit.register(cleanup)
 
-def setup_signals(server):
-    def _sig_handler(signum, frame):
-        try:
-            server.server_close()
-        except Exception:
-            pass
-        cleanup()
-        click.echo("\nServer stopped.")
-        os._exit(0)
-
-    try:
-        signal.signal(signal.SIGINT, _sig_handler)
-        signal.signal(signal.SIGTERM, _sig_handler)
-    except Exception:
-        pass
-
 def create_service(port=8080):
-    global zeroconf_instance, active_service_infos
+    global zeroconf_instance, active_service_infos, dnssd_processes
+    if sys.platform == 'darwin':
+        for stype in BONJOUR_SERVICE_TYPES:
+            clean_type = stype.replace('.local.', '').rstrip('.')
+            logging.info(f"Registering mDNS service {BONJOUR_SERVICE_NAME}.{stype} ({stype})")
+            try:
+                proc = subprocess.Popen(
+                    ["dns-sd", "-R", BONJOUR_SERVICE_NAME, clean_type, "local.", str(port), "path=/SideJITServer/"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
+                dnssd_processes.append(proc)
+            except Exception as e:
+                logging.debug(f"dns-sd registration note: {e}")
+        logging.info("Bonjour services registered successfully")
+        return
+
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("1.1.1.1", 80))
@@ -346,6 +398,7 @@ def create_service(port=8080):
         s.close()
 
     parsed_ip = socket.inet_aton(ip_address)
+    host_target = f"{socket.gethostname().split('.')[0]}.local."
     active_service_infos = [
         ServiceInfo(
             stype,
@@ -353,20 +406,19 @@ def create_service(port=8080):
             addresses=[parsed_ip],
             port=port,
             properties=BONJOUR_PROPERTIES,
+            server=host_target,
         )
         for stype in BONJOUR_SERVICE_TYPES
     ]
 
     try:
-        zeroconf_instance = Zeroconf()
-        max_name_len = max(len(svc.name) for svc in active_service_infos)
+        zeroconf_instance = Zeroconf(interfaces=InterfaceChoice.All)
         for svc in active_service_infos:
-            padded_name = svc.name.ljust(max_name_len)
-            click.echo(f"Registering mDNS service {padded_name}  ({svc.type})...")
+            logging.info(f"Registering mDNS service {svc.name} ({svc.type})")
             zeroconf_instance.register_service(svc, allow_name_change=True)
-        click.echo("Bonjour services registered successfully")
+        logging.info("Bonjour services registered successfully")
     except Exception as e:
-        click.echo(f"Bonjour registration note: {e}")
+        logging.debug(f"Bonjour registration note: {e}")
     
 def get_local_ip():
     try:
@@ -400,87 +452,89 @@ def start_server(verbose, timeout, port, show_installed, pair, version, file, tu
         click.echo(f"pymobiledevice3: {pymd_ver}" + "\n" + f"SideJITServer: {__version__}")
         exit(0)
 
-    log_levels = [logging.WARNING, logging.INFO, logging.DEBUG]
-    verbosity_level = min(len(log_levels) - 1, verbose)
-    root_logger.setLevel(log_levels[verbosity_level])
-
-    is_macos = sys.platform == 'darwin'
-
-    if is_macos:
-        click.echo(
-            "\nmacOS environment detected — using native direct connection\n"
-            "      (no kernel tunnel required, sudo not required).      "
-        )
-    elif not tunnel:
-        click.echo("Non-macOS environment detected — starting CoreDevice tunnel...")
-        try:
-            tunneld_process = multiprocessing.Process(target=start_tunneld_proc)
-            tunneld_process.start()
-            sleep(timeout)
-            click.secho("CoreDevice tunnel is active.", fg='green')
-        except PermissionError:
-            click.secho(
-                "Permission Error: Starting a network tunnel on Linux/Docker requires root privileges.\n"
-                "Please run with sudo or start 'sudo pymobiledevice3 remote tunneld' separately.",
-                fg='red',
-                err=True
-            )
-            exit(1)
-        except Exception as e:
-            click.secho(f"Note: Could not automatically start tunnel process ({e}).", fg='yellow')
-
-    if pair:
-        click.echo("Attempting to pair to a device! (Ctrl+C to stop)")
-        devices = select_devices_by_connection_type(connection_type='USB')
-        while len(devices) == 0:
-            devices = select_devices_by_connection_type(connection_type='USB')
-            click.echo("No devices..")
-            sleep(3)
-
-        create_using_usbmux()
-        devs = [create_using_usbmux(serial=device.serial, autopair=False) for device in devices]
-        click.echo(devices)
-        if len(devices) > 1:
-            dev = prompt_device_list(devs)
-        else:
-            dev = devs[0]
-        dev.pair()
-        if file:
-            click.echo(f"Writing {file}{dev.udid}.plist!")
-            write_pairing(file, dev.identifier)
-        if "y" not in input("Continue? [y/N]: ").lower():
-            exit(0)
-
-    refresh_devs(show_installed)
-
-    if file:
-        with devs_lock:
-            current_devs = list(devs)
-        if len(current_devs) > 1:
-            dev = prompt_device_list(current_devs)
-        else:
-            dev = current_devs[0]
-        click.echo(f"Writing {file}{dev.udid}.plist!")
-        write_pairing(file, dev.udid)
-
-    create_service(port)
-    
-    SimpleHTTPRequestHandler.ENABLE_SHOW_INSTALLED = show_installed
-    server = ThreadingHTTPServer(('0.0.0.0', port), SimpleHTTPRequestHandler)
-    local_ip = get_local_ip()
-    click.echo(f"Server started on http://{local_ip}:{port}")
-    setup_signals(server)
-    
     try:
-        server.serve_forever()
-    except (KeyboardInterrupt, SystemExit):
-        pass
-    finally:
+        log_levels = [logging.INFO, logging.INFO, logging.DEBUG]
+        verbosity_level = min(len(log_levels) - 1, verbose)
+        root_logger.setLevel(log_levels[verbosity_level])
+
+        is_macos = sys.platform == 'darwin'
+
+        if is_macos:
+            click.echo(
+                "\nmacOS environment detected — using native direct connection\n"
+                "      (no kernel tunnel required, sudo not required).      \n"
+            )
+        elif not tunnel:
+            logging.info("Non-macOS environment detected — starting CoreDevice tunnel...")
+            try:
+                tunneld_process = multiprocessing.Process(target=start_tunneld_proc)
+                tunneld_process.start()
+                sleep(timeout)
+                logging.info("CoreDevice tunnel is active.")
+            except PermissionError:
+                logging.error(
+                    "Permission Error: Starting a network tunnel on Linux/Docker requires root privileges. "
+                    "Please run with sudo or start 'sudo pymobiledevice3 remote tunneld' separately."
+                )
+                exit(1)
+            except Exception as e:
+                logging.warning(f"Note: Could not automatically start tunnel process ({e}).")
+
+        if pair:
+            logging.info("Attempting to pair to a device! (Ctrl+C to stop)")
+            async def _pair_flow():
+                devices = await select_devices_by_connection_type(connection_type='USB')
+                while len(devices) == 0:
+                    devices = await select_devices_by_connection_type(connection_type='USB')
+                    logging.info("Waiting for USB devices...")
+                    sleep(3)
+
+                paired_devs = [await create_using_usbmux(serial=device.serial, autopair=False) for device in devices]
+                if len(devices) > 1:
+                    chosen = prompt_device_list(paired_devs)
+                else:
+                    chosen = paired_devs[0]
+                await chosen.pair()
+                return chosen
+
+            paired_dev = asyncio.run(_pair_flow())
+            if file:
+                logging.info(f"Writing {file}{paired_dev.udid}.plist!")
+                write_pairing(file, paired_dev.identifier)
+            if "y" not in input("Continue? [y/N]: ").lower():
+                exit(0)
+
+        refresh_devs(show_installed)
+
+        if file:
+            with devs_lock:
+                current_devs = list(devs)
+            if len(current_devs) > 1:
+                dev = prompt_device_list(current_devs)
+            else:
+                dev = current_devs[0]
+            logging.info(f"Writing {file}{dev.udid}.plist!")
+            write_pairing(file, dev.udid)
+
+        create_service(port)
+        
+        SimpleHTTPRequestHandler.ENABLE_SHOW_INSTALLED = show_installed
+        server = ThreadingHTTPServer(('0.0.0.0', port), SimpleHTTPRequestHandler)
+        local_ip = get_local_ip()
+        logging.info(f"Server started on http://{local_ip}:{port}")
+        
         try:
-            server.server_close()
-        except Exception:
-            pass
+            server.serve_forever()
+        finally:
+            try:
+                server.server_close()
+            except Exception:
+                pass
+    except (KeyboardInterrupt, SystemExit):
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    finally:
         cleanup()
-        click.echo("\nServer stopped.")
-        exit(0)
+        logging.info("Server stopped.")
+        os._exit(0)
     
